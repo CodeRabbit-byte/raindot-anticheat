@@ -1,0 +1,4 @@
+Credit: https://github.com/femboytatp/meowtils/
+Credit: https://github.com/kireikosasha/MX-Project
+
+This project was completely Ai assissted. There might false flags relating to killaura. I've tried to reduce them the best I can. Have fun and try to improve the project in anyway you can. 
