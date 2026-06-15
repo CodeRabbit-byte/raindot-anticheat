@@ -19,7 +19,12 @@ import net.minecraft.util.BlockPos;
 import net.minecraft.util.EnumChatFormatting;
 import first.rain.anticheat.Rain;
 import first.rain.anticheat.config.cfg;
+import first.rain.anticheat.util.RotationMath;
+import first.rain.anticheat.util.calibration.AimHeuristics;
+import first.rain.anticheat.util.calibration.RotationSample;
+import first.rain.anticheat.util.calibration.SampleRecorder;
 import first.rain.anticheat.util.anticheat.AlertManager;
+import first.rain.anticheat.util.anticheat.EvidenceLedger;
 import first.rain.anticheat.util.anticheat.PlayerEligibility;
 
 /**
@@ -82,8 +87,7 @@ public class KillauraCheck {
    private static final int WINDOW_SIZE = 10;
    /** Quantization step of observed remote rotations (360 / 256). */
    private static final float QUANTUM = 1.40625F;
-   /** Shared flag economy (AimBasicCheck localVl_limit / fade per window ~ 0.5 per tick). */
-   private static final float VL_LIMIT = 400.0F;
+   /** Diagnostic-only VL fade per tick (the aimVl counter shown in debug; alerts go via the ledger). */
    private static final float VL_FADE_PER_TICK = 0.5F;
 
    // consume component (old Killaura B)
@@ -151,6 +155,18 @@ public class KillauraCheck {
    /** Combat ticks between -1 decay of the lock/sprint hit counters. */
    private static final int MOVE_DECAY_TICKS = 40;
 
+   // silent(pitch): a snap whose pitch also lands inside the target's vertical
+   // hitbox span — the rotation is locked in 2D, not just yaw. Silent aim fixes
+   // pitch with the same robotic precision as yaw; a human flick rarely nails
+   // both axes onto a moving body at once.
+   private static final float PITCH_LOCK_ERROR = 3.0F;
+   // multi-aura: two snap hits that land on DISTINCT players within this many
+   // ticks. No human swaps full aim between two targets that fast, repeatedly.
+   private static final long MULTI_SWITCH_TICKS = 6L;
+   // hit-confirm: a snap onto a target that took a hit within this many ticks of
+   // the attacker's swing — the rotation provably ended on a player who got hit.
+   private static final long HITCONFIRM_TICKS = 2L;
+
    /** Aura target search radius around the attacker (blocks). */
    private static final double TARGET_RANGE_SQ = 36.0D;
    /** Half hitbox width (0.3) plus margin, for bearing-span tests. */
@@ -160,7 +176,9 @@ public class KillauraCheck {
 
    private final Map<UUID, State> states = new HashMap<UUID, State>();
    private final Map<UUID, Trail> trails = new HashMap<UUID, Trail>();
-   private boolean failedKillaura = false;
+   /** Per-tick cache of eligible real players, shared across all attackers. */
+   private final List<EntityPlayer> eligibleCache = new ArrayList<EntityPlayer>();
+   private long eligibleCacheTick = Long.MIN_VALUE;
 
    private static final class State {
       // rotation stream
@@ -169,8 +187,12 @@ public class KillauraCheck {
       boolean hasRotation;
       // combat gate
       long lastSwingTick = Long.MIN_VALUE;
-      // shared flag economy
+      // shared flag economy (kept as a diagnostic VL; alerts go through the ledger)
       float aimVl;
+      // corroboration model: which families have fired recently and how strongly
+      final EvidenceLedger ledger = new EvidenceLedger();
+      // multi-aura: the target the last snap landed on, for switch detection
+      UUID lastSnapTargetId;
       // heuristic window
       final List<Float> yawChangeWindow = new ArrayList<Float>();
       int snapStreak;
@@ -205,15 +227,19 @@ public class KillauraCheck {
       int consumeVl;
    }
 
-   /** Short per-player position history, newest entry at index 0. */
+   /** Short per-player position history, newest entry at index 0, plus hit edges. */
    private static final class Trail {
       final double[] x = new double[TRAIL_LEN];
       final double[] z = new double[TRAIL_LEN];
       long lastTick = Long.MIN_VALUE;
       int size;
+      // hurtTime this/last distinct tick, for confirmed-hit (rising-edge) detection
+      int hurtTime;
+      int prevHurtTime;
 
-      void push(double px, double pz, long tick) {
+      void push(double px, double pz, long tick, int hurt) {
          if (tick == this.lastTick && this.size > 0) {
+            this.hurtTime = hurt; // same tick, just keep the freshest hurt reading
             return;
          }
          System.arraycopy(this.x, 0, this.x, 1, TRAIL_LEN - 1);
@@ -221,9 +247,16 @@ public class KillauraCheck {
          this.x[0] = px;
          this.z[0] = pz;
          this.lastTick = tick;
+         this.prevHurtTime = this.hurtTime;
+         this.hurtTime = hurt;
          if (this.size < TRAIL_LEN) {
             ++this.size;
          }
+      }
+
+      /** True when hurtTime just went 0 -> positive: the player took a hit this tick. */
+      boolean tookHit() {
+         return this.hurtTime > 0 && this.prevHurtTime == 0;
       }
    }
 
@@ -243,12 +276,17 @@ public class KillauraCheck {
 
       // Keep position history fresh for this player and the observer — both
       // are bearing candidates when someone else is the attacker.
-      this.trail(uuid).push(player.field_70165_t, player.field_70161_v, tick);
+      this.trail(uuid).push(player.field_70165_t, player.field_70161_v, tick, player.field_70737_aN);
       this.trail(mc.field_71439_g.func_110124_au())
-         .push(mc.field_71439_g.field_70165_t, mc.field_71439_g.field_70161_v, tick);
+         .push(mc.field_71439_g.field_70165_t, mc.field_71439_g.field_70161_v, tick,
+            mc.field_71439_g.field_70737_aN);
 
       if (player.field_70154_o != null) { // riding: vehicle rotations/consume timing are unreliable
          return;
+      }
+
+      if (cfg.v.recordSamples) {
+         this.recordSample(mc, player, uuid, tick);
       }
 
       this.consumeComponent(player, st, tick);
@@ -303,7 +341,7 @@ public class KillauraCheck {
       if (absYawChange != 0.0F || absPitchChange != 0.0F) { // MX components skip zero-delta events
          st.yawChangeWindow.add(absYawChange);
          if (st.yawChangeWindow.size() >= WINDOW_SIZE) {
-            this.analyzeWindow(player, st, st.yawChangeWindow);
+            this.analyzeWindow(player, st, tick, st.yawChangeWindow);
             st.yawChangeWindow.clear();
          }
       }
@@ -311,17 +349,22 @@ public class KillauraCheck {
       // geometry components share one candidate scan per tick
       List<EntityPlayer> targets = this.targetsNear(mc, player, tick);
       this.burstMachine(player, st, tick, yawChange, prevYaw, targets);
-      this.trackComponent(player, st, yaw, targets);
-      this.movementComponent(mc, player, st, moveX, moveY, moveZ, yaw, targets);
+      this.trackComponent(player, st, tick, yaw, targets);
+      this.movementComponent(mc, player, st, tick, moveX, moveY, moveZ, yaw, targets);
 
-      // shared flag economy
-      if (st.aimVl > VL_LIMIT) {
-         this.failedKillaura = true;
-         AlertManager.flag(player, AlertManager.CheckType.KILLAURA, (int)(st.aimVl / 10.0F));
-         st.aimVl = 360.0F;
-      }
+      // Alerting is gated by the corroboration model, not by any single component:
+      // a noisy lone signal can no longer flag, while a real cheat trips several
+      // independent families and flags at once. (AlertManager still dedups.)
+      this.maybeAlert(player, st, tick);
       if (st.aimVl > 0.0F) {
          st.aimVl = Math.max(0.0F, st.aimVl - VL_FADE_PER_TICK);
+      }
+   }
+
+   /** Flag when the corroboration model says the accumulated evidence is enough. */
+   private void maybeAlert(EntityPlayer player, State st, long tick) {
+      if (st.ledger.shouldAlert(tick)) {
+         AlertManager.flag(player, AlertManager.CheckType.KILLAURA, (int)(st.ledger.confidence(tick) * 40.0F));
       }
    }
 
@@ -331,57 +374,17 @@ public class KillauraCheck {
     * change ("robotized"), plus the both-direction big-jump snap pattern.
     * Tolerances rescaled from MX's raw-packet floats to quantization steps.
     */
-   private void analyzeWindow(EntityPlayer player, State st, List<Float> window) {
-      float yawChangeFirst = window.get(0);
-      float oldYawChange = yawChangeFirst;
-      int machineKnownMovement = 0;
-      int constantRotations = 0;
-      int robotizedAmount = 0;
-      int bigSwingUp = 0;
-      int bigSwingDown = 0;
-
-      for (float yawChange : window) {
-         float robotized = Math.abs(yawChange - yawChangeFirst);
-         float diffBetweenYawChanges = yawChange - oldYawChange;
-         if (robotized < QUANTUM * 1.5F && yawChange > QUANTUM * 2.0F) {
-            ++robotizedAmount;
-         }
-         if (robotized < QUANTUM && yawChange > QUANTUM * 3.0F) {
-            ++machineKnownMovement;
-         }
-         if (robotized < QUANTUM * 0.5F && yawChange > QUANTUM * 2.5F) {
-            ++constantRotations;
-         }
-         // AimBasicCheck aggressivePatternI2/D2 used +-2 on raw floats; observed
-         // data needs real snaps, so +-12 (a 35deg+ flick spread over interpolation).
-         if (diffBetweenYawChanges > 12.0F) {
-            ++bigSwingUp;
-         }
-         if (diffBetweenYawChanges < -12.0F) {
-            ++bigSwingDown;
-         }
-         oldYawChange = yawChange;
+   private void analyzeWindow(EntityPlayer player, State st, long tick, List<Float> window) {
+      float[] arr = new float[window.size()];
+      for (int i = 0; i < arr.length; ++i) {
+         arr[i] = window.get(i);
       }
-
-      // MX addLocalVl weights: aim=100, constant=65, sync=50.
-      if (machineKnownMovement > 8) {
-         this.addVl(player, st, 100.0F, "heuristic(aim)");
-      }
-      if (constantRotations > 6) {
-         this.addVl(player, st, 65.0F, "heuristic(constant)");
-      }
-      if (robotizedAmount > 8) {
-         this.addVl(player, st, 50.0F, "heuristic(sync)");
-      }
-
-      // pattern(snap): both-direction big jumps with a persistence streak (>2 windows)
-      if (bigSwingUp > 1 && bigSwingDown > 1 && bigSwingUp + bigSwingDown > 4) {
-         ++st.snapStreak;
-         if (st.snapStreak > 2) {
-            this.addVl(player, st, 55.0F, "pattern(snap)");
-         }
-      } else {
-         st.snapStreak = 0;
+      AimHeuristics.Result result = AimHeuristics.analyze(arr, st.snapStreak);
+      st.snapStreak = result.snapStreak;
+      for (AimHeuristics.Fire fire : result.fires) {
+         // all rotation-window signals share the HEURISTIC family: many windows
+         // firing is still one kind of evidence and must not self-corroborate.
+         this.addVl(player, st, tick, fire.vl, EvidenceLedger.Family.HEURISTIC, fire.reason);
       }
    }
 
@@ -446,11 +449,13 @@ public class KillauraCheck {
       float bestErr = Float.MAX_VALUE;
       float bestPre = 0.0F;
       float bestPreInside = Float.MAX_VALUE;
+      EntityPlayer bestTarget = null;
       for (EntityPlayer target : targets) {
          Trail trail = this.trail(target.func_110124_au());
          float err = this.minInsideError(player, trail, st.lastYaw);
          if (err < bestErr) {
             bestErr = err;
+            bestTarget = target;
             float bearingNow = bearingTo(player, trail.x[0], trail.z[0]);
             bestPre = Math.abs(wrapDegrees(st.preBurstYaw - bearingNow));
          }
@@ -458,23 +463,46 @@ public class KillauraCheck {
       }
 
       if (bestErr <= QUANTUM && bestPre > SNAP_PRE_ERROR_MIN) {
+         UUID bestId = bestTarget.func_110124_au();
+         long prevSnapTick = st.lastSnapHitTick;
+         UUID prevSnapId = st.lastSnapTargetId;
          ++st.snapHits;
          st.lastSnapHitTick = tick;
+         st.lastSnapTargetId = bestId;
          this.debug(player, "silent(snap) hit " + st.snapHits + "/" + (st.snapHits + st.snapMisses)
             + " land=" + String.format("%.1f", bestErr) + (char)176 + " pre=" + (int)bestPre + (char)176);
+
+         // silent(snap): repeated packet-precision landings. Now a corroborating
+         // family rather than an instant flag — it must pair with another signal,
+         // or be promoted by a confirmed hit / pitch lock / target switch below.
          if (st.snapHits >= SNAP_MIN_HITS && st.snapHits > st.snapMisses) {
-            this.addVl(player, st, SNAP_VL, "silent(snap)");
-            // silent(snap) is promoted to alert directly: repeated packet-precision
-            // landings are confirmed silent aim, no need to wait out the shared pool
-            // (AlertManager still debounces to one chat line per 200 ticks).
-            this.failedKillaura = true;
-            AlertManager.flag(player, AlertManager.CheckType.KILLAURA, (int)(st.aimVl / 10.0F));
+            this.addVl(player, st, tick, SNAP_VL, EvidenceLedger.Family.SNAP, "silent(snap)");
+         }
+
+         // item 1: pitch-snap symmetry — the rotation also landed inside the
+         // target's vertical span, so the aim is locked in 2D, not just yaw.
+         if (this.pitchLocked(player, bestTarget)) {
+            this.addVl(player, st, tick, SNAP_VL, EvidenceLedger.Family.PITCH, "silent(pitch)");
+         }
+
+         // item 3: confirmed hit — the snap landed on a player who took a hit
+         // within a couple of ticks of this attacker's swing. Near-unspoofable.
+         if (this.hitConfirmed(st, bestId, tick)) {
+            this.addVl(player, st, tick, SNAP_VL, EvidenceLedger.Family.HITCONFIRM, "hitconfirm");
+         }
+
+         // item 1: multi-aura — two snaps onto DISTINCT players within a few
+         // ticks. No human re-acquires full aim on a new target that fast.
+         if (prevSnapId != null && !prevSnapId.equals(bestId) && prevSnapTick != Long.MIN_VALUE
+            && tick - prevSnapTick > 0 && tick - prevSnapTick <= MULTI_SWITCH_TICKS) {
+            this.addVl(player, st, tick, SNAP_VL, EvidenceLedger.Family.MULTI,
+               "silent(multi) switch in " + (tick - prevSnapTick) + "t");
          }
       } else if (bestPreInside <= QUANTUM && bestErr > SNAP_PRE_ERROR_MIN * 0.75F) {
          // burst started on a target and left it — the return leg of a
          // snap-attack-return silent aim cycle
          if (st.lastSnapHitTick != Long.MIN_VALUE && tick - st.lastSnapHitTick <= RETURN_PAIR_TICKS) {
-            this.addVl(player, st, RETURN_VL, "silent(return)");
+            this.addVl(player, st, tick, RETURN_VL, EvidenceLedger.Family.RETURN, "silent(return)");
          }
       } else if (bestPre > SNAP_PRE_ERROR_MIN && bestErr > QUANTUM * 2.0F) {
          ++st.snapMisses; // genuine flick that landed past/short of everyone
@@ -482,11 +510,41 @@ public class KillauraCheck {
    }
 
    /**
+    * item 1 (pitch-snap symmetry): true when the observed pitch points inside the
+    * target's vertical hitbox span. Silent aim fixes pitch with the same robotic
+    * precision as yaw; a human flick rarely nails both axes onto a moving body.
+    */
+   private boolean pitchLocked(EntityPlayer player, EntityPlayer target) {
+      double dx = target.field_70165_t - player.field_70165_t;
+      double dz = target.field_70161_v - player.field_70161_v;
+      double horizDist = Math.sqrt(dx * dx + dz * dz);
+      double attackerEyeY = player.field_70163_u + player.func_70047_e();
+      float err = RotationMath.insidePitchError(attackerEyeY, horizDist,
+         target.field_70163_u, target.field_70131_O, player.field_70125_A);
+      return err <= PITCH_LOCK_ERROR;
+   }
+
+   /**
+    * item 3 (basic hit correlation): true when the snap target took a hit this
+    * tick (hurtTime rising edge) within a couple of ticks of this attacker's own
+    * swing — i.e. the rotation provably ended on a player who got hit. Observer-
+    * side we can't prove THIS attacker dealt it, but a snap onto the hitbox plus a
+    * matching swing plus the victim flinching is as close to a confirmed aura hit
+    * as the broadcast stream allows.
+    */
+   private boolean hitConfirmed(State st, UUID targetId, long tick) {
+      if (st.lastSwingTick == Long.MIN_VALUE || tick - st.lastSwingTick > HITCONFIRM_TICKS) {
+         return false;
+      }
+      return this.trail(targetId).tookHit();
+   }
+
+   /**
     * silent(track): while the bearing to the same target rotates faster than
     * 2.5 deg/tick (strafing fight), count how often the observed yaw stays
     * inside that target's hitbox span. Lock-on aim holds ~100%; humans drift.
     */
-   private void trackComponent(EntityPlayer player, State st, float yaw, List<EntityPlayer> targets) {
+   private void trackComponent(EntityPlayer player, State st, long tick, float yaw, List<EntityPlayer> targets) {
       EntityPlayer target = null;
       double bestDistSq = Double.MAX_VALUE;
       for (EntityPlayer candidate : targets) {
@@ -522,7 +580,8 @@ public class KillauraCheck {
             }
             if (st.trackSamples >= TRACK_WINDOW) {
                if ((float)st.trackTicks >= TRACK_RATIO * (float)st.trackSamples) {
-                  this.addVl(player, st, TRACK_VL, "silent(track) " + st.trackTicks + "/" + st.trackSamples);
+                  this.addVl(player, st, tick, TRACK_VL, EvidenceLedger.Family.TRACK,
+                     "silent(track) " + st.trackTicks + "/" + st.trackSamples);
                }
                st.trackSamples = 0;
                st.trackTicks = 0;
@@ -541,7 +600,7 @@ public class KillauraCheck {
     * an offset no sprintable input can produce (proper bucket-quantized fixes,
     * or orbiting a victim while yaw-locked).
     */
-   private void movementComponent(Minecraft mc, EntityPlayer player, State st,
+   private void movementComponent(Minecraft mc, EntityPlayer player, State st, long tick,
       double moveX, double moveY, double moveZ, float yaw, List<EntityPlayer> targets) {
       // slow decay so isolated lock/sprint ticks don't pool up over a long fight
       if (++st.moveTickCounter >= MOVE_DECAY_TICKS) {
@@ -591,7 +650,8 @@ public class KillauraCheck {
          this.debug(player, "movement(sprint) tick " + st.sprintDesync + "/" + SPRINT_HITS
             + " off=" + (int)offset + (char)176 + " spd=" + String.format("%.2f", speed));
          if (st.sprintDesync >= SPRINT_HITS) {
-            this.addVl(player, st, MOVE_SPRINT_VL, "movement(sprint) " + (int)offset + (char)176);
+            this.addVl(player, st, tick, MOVE_SPRINT_VL, EvidenceLedger.Family.MOVEMENT,
+               "movement(sprint) " + (int)offset + (char)176);
             st.sprintDesync -= SPRINT_HITS;
          }
       }
@@ -608,7 +668,8 @@ public class KillauraCheck {
                this.debug(player, "movement(lock) tick " + st.lockDesync + "/" + LOCK_HITS
                   + " res=" + (int)residual + (char)176);
                if (st.lockDesync >= LOCK_HITS) {
-                  this.addVl(player, st, MOVE_LOCK_VL, "movement(lock) " + (int)residual + (char)176);
+                  this.addVl(player, st, tick, MOVE_LOCK_VL, EvidenceLedger.Family.MOVEMENT,
+                     "movement(lock) " + (int)residual + (char)176);
                   st.lockDesync -= LOCK_HITS;
                }
                break;
@@ -624,7 +685,8 @@ public class KillauraCheck {
       if (st.moveSamples >= MOVE_WINDOW) {
          float mean = st.residualSum / (float)st.moveSamples;
          if (mean > MOVE_MEAN_LIMIT) {
-            this.addVl(player, st, MOVE_VL, "movement(fix) mean=" + String.format("%.1f", mean)
+            this.addVl(player, st, tick, MOVE_VL, EvidenceLedger.Family.MOVEMENT,
+               "movement(fix) mean=" + String.format("%.1f", mean)
                + (char)176 + " hard=" + st.moveDesyncTicks + "/" + st.moveSamples);
          }
          st.moveSamples = 0;
@@ -635,8 +697,7 @@ public class KillauraCheck {
 
    /** Distance (deg) from an angle to the nearest multiple of 45 — the legal strafe offsets. */
    private static float bucketResidual(float offset) {
-      float nearest = 45.0F * Math.round(offset / 45.0F);
-      return Math.abs(wrapDegrees(offset - nearest));
+      return RotationMath.bucketResidual(offset);
    }
 
    /** consume: the old Killaura B — swinging at entities mid eat/drink. */
@@ -666,19 +727,50 @@ public class KillauraCheck {
                + " | Item=" + String.valueOf(Item.field_150901_e.func_177774_c(heldItem.func_77973_b())));
          }
          if (st.consumeVl >= CONSUME_FAIL_VL) {
-            this.failedKillaura = true;
-            AlertManager.flag(player, AlertManager.CheckType.KILLAURA, st.consumeVl);
+            // CONSUME is a standalone family: swinging mid-consume is its own cheat
+            // signature and needs no corroboration, so one report flags via the ledger.
+            // Alert here too, since this runs before the rotation combat-gate return.
+            this.addVl(player, st, tick, CONSUME_FAIL_VL, EvidenceLedger.Family.CONSUME, "consume");
+            this.maybeAlert(player, st, tick);
          }
       } else if (st.consumeVl > 0) {
          --st.consumeVl;
       }
    }
 
-   /** Players within aura range of the attacker that could be aim targets. */
+   /** Capture one tick of this player's observable state + nearby targets for offline calibration. */
+   private void recordSample(Minecraft mc, EntityPlayer player, UUID uuid, long tick) {
+      List<EntityPlayer> targets = this.targetsNear(mc, player, tick);
+      double[] tx = new double[targets.size()];
+      double[] ty = new double[targets.size()];
+      double[] tz = new double[targets.size()];
+      for (int i = 0; i < targets.size(); ++i) {
+         EntityPlayer t = targets.get(i);
+         tx[i] = t.field_70165_t;
+         ty[i] = t.field_70163_u;
+         tz[i] = t.field_70161_v;
+      }
+      Block ground = mc.field_71441_e.func_180495_p(
+         new BlockPos(player.field_70165_t, player.field_70163_u - 0.5D, player.field_70161_v)).func_177230_c();
+      boolean onIce = ground == Blocks.field_150432_aD || ground == Blocks.field_150403_cj;
+      RotationSample sample = new RotationSample(tick, player.field_70165_t, player.field_70163_u,
+         player.field_70161_v, player.field_70177_z, player.field_70125_A, player.field_70122_E,
+         player.func_70051_ag(), player.func_71039_bw(), player.field_82175_bq, player.field_70737_aN,
+         onIce, tx, ty, tz);
+      SampleRecorder.record(uuid.toString(), sample);
+   }
+
+   /**
+    * Players within aura range of the attacker that could be aim targets. The
+    * expensive part — the {@link PlayerEligibility#isRealPlayer} netHandler
+    * lookups — is computed once per tick and shared across every attacker (was
+    * O(n^2) per tick: a full eligibility scan for each checked player).
+    */
    private List<EntityPlayer> targetsNear(Minecraft mc, EntityPlayer attacker, long tick) {
+      List<EntityPlayer> eligible = this.eligiblePlayers(mc, tick);
       List<EntityPlayer> out = new ArrayList<EntityPlayer>();
-      for (EntityPlayer p : mc.field_71441_e.field_73010_i) {
-         if (!PlayerEligibility.shouldUseAsTarget(p, attacker)) {
+      for (EntityPlayer p : eligible) {
+         if (p == attacker) {
             continue;
          }
          double dx = p.field_70165_t - attacker.field_70165_t;
@@ -687,10 +779,24 @@ public class KillauraCheck {
          if (dx * dx + dy * dy + dz * dz > TARGET_RANGE_SQ) {
             continue;
          }
-         this.trail(p.func_110124_au()).push(p.field_70165_t, p.field_70161_v, tick);
+         this.trail(p.func_110124_au()).push(p.field_70165_t, p.field_70161_v, tick, p.field_70737_aN);
          out.add(p);
       }
       return out;
+   }
+
+   /** Eligible real players this tick, rebuilt at most once per tick. */
+   private List<EntityPlayer> eligiblePlayers(Minecraft mc, long tick) {
+      if (tick != this.eligibleCacheTick) {
+         this.eligibleCache.clear();
+         for (EntityPlayer p : mc.field_71441_e.field_73010_i) {
+            if (PlayerEligibility.isRealPlayer(p)) {
+               this.eligibleCache.add(p);
+            }
+         }
+         this.eligibleCacheTick = tick;
+      }
+      return this.eligibleCache;
    }
 
    /**
@@ -700,32 +806,21 @@ public class KillauraCheck {
     * ~1-tick rotation interpolation lag can't manufacture error.
     */
    private float minInsideError(EntityPlayer attacker, Trail trail, float yaw) {
-      float best = Float.MAX_VALUE;
-      for (int i = 0; i < trail.size; ++i) {
-         double dx = trail.x[i] - attacker.field_70165_t;
-         double dz = trail.z[i] - attacker.field_70161_v;
-         double horizDist = Math.sqrt(dx * dx + dz * dz);
-         if (horizDist < 0.5D) { // overlapping — bearing is meaningless
-            continue;
-         }
-         float bearing = (float)(Math.atan2(dz, dx) * 180.0D / Math.PI) - 90.0F;
-         float err = Math.abs(wrapDegrees(yaw - bearing));
-         float halfWidth = (float)Math.toDegrees(Math.atan2(HITBOX_HALF_WIDTH, horizDist));
-         best = Math.min(best, Math.max(0.0F, err - halfWidth));
-      }
-      return best;
+      return RotationMath.minInsideError(attacker.field_70165_t, attacker.field_70161_v,
+         trail.x, trail.z, trail.size, yaw, HITBOX_HALF_WIDTH);
    }
 
    /** Yaw bearing from the attacker to a world position (vanilla faceEntity formula). */
    private static float bearingTo(EntityPlayer attacker, double x, double z) {
-      double dx = x - attacker.field_70165_t;
-      double dz = z - attacker.field_70161_v;
-      return (float)(Math.atan2(dz, dx) * 180.0D / Math.PI) - 90.0F;
+      return RotationMath.bearingTo(attacker.field_70165_t, attacker.field_70161_v, x, z);
    }
 
-   private void addVl(EntityPlayer player, State st, float vl, String reason) {
-      st.aimVl += vl;
-      this.debug(player, "aim component: " + reason + " | vl=" + (int)st.aimVl + " (+" + (int)vl + ")");
+   private void addVl(EntityPlayer player, State st, long tick, float vl,
+      EvidenceLedger.Family family, String reason) {
+      st.aimVl += vl; // kept purely as a diagnostic counter shown in debug
+      st.ledger.add(family, tick);
+      this.debug(player, "aim component: " + reason + " | " + family + " | vl=" + (int)st.aimVl
+         + " (+" + (int)vl + ")");
    }
 
    private void debug(EntityPlayer player, String message) {
@@ -747,6 +842,8 @@ public class KillauraCheck {
 
    private void resetSession(State st) {
       this.resetBurst(st);
+      st.ledger.reset();
+      st.lastSnapTargetId = null;
       st.quietTicks = 0;
       st.snapHits = 0;
       st.snapMisses = 0;
@@ -764,33 +861,24 @@ public class KillauraCheck {
       st.moveTickCounter = 0;
    }
 
-   public boolean failedKillaura() {
-      return this.failedKillaura;
-   }
-
    public void forgetPlayer(UUID uuid) {
       if (uuid == null) {
          return;
       }
       this.states.remove(uuid);
       this.trails.remove(uuid);
-      if (this.states.isEmpty()) {
-         this.failedKillaura = false;
-      }
    }
 
    public void retainPlayers(Set<UUID> checkablePlayerIds, Set<UUID> realPlayerIds) {
       this.states.keySet().retainAll(checkablePlayerIds);
       this.trails.keySet().retainAll(realPlayerIds);
-      if (this.states.isEmpty()) {
-         this.failedKillaura = false;
-      }
    }
 
    public void reset() {
-      this.failedKillaura = false;
       this.states.clear();
       this.trails.clear();
+      this.eligibleCache.clear();
+      this.eligibleCacheTick = Long.MIN_VALUE;
    }
 
    private boolean isConsumable(Item item) {
@@ -798,13 +886,6 @@ public class KillauraCheck {
    }
 
    private static float wrapDegrees(float angle) {
-      angle %= 360.0F;
-      if (angle >= 180.0F) {
-         angle -= 360.0F;
-      }
-      if (angle < -180.0F) {
-         angle += 360.0F;
-      }
-      return angle;
+      return RotationMath.wrapDegrees(angle);
    }
 }

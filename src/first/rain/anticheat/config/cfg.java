@@ -7,7 +7,10 @@ import java.io.IOException;
 import java.util.Properties;
 
 /**
- * Minimal config holder matching the cfg.v.* access pattern. Persists to
+ * Minimal config holder. Accessed everywhere as {@code cfg.v.<field>} — the
+ * lowercase class name and the single static {@link Values} instance {@code v}
+ * are an intentional convention that keeps call sites terse ({@code cfg.v.detectKillaura});
+ * treat {@code cfg} as a namespace, not a normal class. Persists to
  * .minecraft/config/rain.properties; the ClickGUI calls save() on close.
  */
 public class cfg {
@@ -18,7 +21,14 @@ public class cfg {
       public boolean detectAutoBlock = true;
       public boolean detectLegitScaffold = true;
       public boolean detectKillaura = true;
+      public boolean detectNoSlow = true;
+      public boolean detectSpeed = true;
+      public boolean detectFly = true;
       public boolean debugMessages = false;
+      public boolean recordSamples = false;
+
+      public boolean markDecayEnabled = true;
+      public int markDecayTicks = 600; // ticks since last violation before a mark clears (20 tps)
 
       public boolean flashEnabled = false;
       public int flashColor = 0xFF3B30;   // RGB, no alpha
@@ -46,7 +56,13 @@ public class cfg {
       v.detectAutoBlock = parseBool(props, "detectAutoBlock", v.detectAutoBlock);
       v.detectLegitScaffold = parseBool(props, "detectLegitScaffold", v.detectLegitScaffold);
       v.detectKillaura = parseBool(props, "detectKillaura", v.detectKillaura);
+      v.detectNoSlow = parseBool(props, "detectNoSlow", v.detectNoSlow);
+      v.detectSpeed = parseBool(props, "detectSpeed", v.detectSpeed);
+      v.detectFly = parseBool(props, "detectFly", v.detectFly);
       v.debugMessages = parseBool(props, "debugMessages", v.debugMessages);
+      v.recordSamples = parseBool(props, "recordSamples", v.recordSamples);
+      v.markDecayEnabled = parseBool(props, "markDecayEnabled", v.markDecayEnabled);
+      v.markDecayTicks = Math.max(0, parseInt(props, "markDecayTicks", v.markDecayTicks));
       v.flashEnabled = parseBool(props, "flashEnabled", v.flashEnabled);
       v.flashColor = parseHexColor(props, "flashColor", v.flashColor);
       v.flashOpacity = Math.max(0, Math.min(100, parseInt(props, "flashOpacity", v.flashOpacity)));
@@ -60,7 +76,13 @@ public class cfg {
       props.setProperty("detectAutoBlock", Boolean.toString(v.detectAutoBlock));
       props.setProperty("detectLegitScaffold", Boolean.toString(v.detectLegitScaffold));
       props.setProperty("detectKillaura", Boolean.toString(v.detectKillaura));
+      props.setProperty("detectNoSlow", Boolean.toString(v.detectNoSlow));
+      props.setProperty("detectSpeed", Boolean.toString(v.detectSpeed));
+      props.setProperty("detectFly", Boolean.toString(v.detectFly));
       props.setProperty("debugMessages", Boolean.toString(v.debugMessages));
+      props.setProperty("recordSamples", Boolean.toString(v.recordSamples));
+      props.setProperty("markDecayEnabled", Boolean.toString(v.markDecayEnabled));
+      props.setProperty("markDecayTicks", Integer.toString(v.markDecayTicks));
       props.setProperty("flashEnabled", Boolean.toString(v.flashEnabled));
       props.setProperty("flashColor", String.format("%06X", v.flashColor & 0xFFFFFF));
       props.setProperty("flashOpacity", Integer.toString(v.flashOpacity));

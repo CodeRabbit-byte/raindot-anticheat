@@ -57,6 +57,10 @@ public class Rain {
       if (mc.field_71441_e == null || mc.field_71439_g == null) {
          return;
       }
+      long tick = mc.field_71441_e.func_82737_E();
+      // Expire stale marks first so a decayed player becomes checkable again this tick.
+      AlertManager.expire(tick);
+
       List<?> players = mc.field_71441_e.field_73010_i; // playerEntities
       Set<UUID> realPlayerIds = new HashSet<UUID>();
       Set<UUID> checkablePlayerIds = new HashSet<UUID>();
@@ -68,7 +72,9 @@ public class Rain {
          if (PlayerEligibility.isRealPlayer(player)) {
             realPlayerIds.add(player.func_110124_au());
          }
-         if (PlayerEligibility.shouldCheckPlayer(player) && !AlertManager.isMarked(player.func_110124_au())) {
+         // Marked players stay checkable so further violations refresh their
+         // mark (and let it decay only after they genuinely stop).
+         if (PlayerEligibility.shouldCheckPlayer(player)) {
             checkablePlayerIds.add(player.func_110124_au());
          }
       }
@@ -78,7 +84,7 @@ public class Rain {
             continue;
          }
          EntityPlayer player = (EntityPlayer)obj;
-         if (PlayerEligibility.shouldCheckPlayer(player) && !AlertManager.isMarked(player.func_110124_au())) {
+         if (PlayerEligibility.shouldCheckPlayer(player)) {
             ANTICHEAT.anticheatCheck(player);
          }
       }

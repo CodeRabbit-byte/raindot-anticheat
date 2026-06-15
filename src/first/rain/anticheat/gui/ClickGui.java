@@ -15,7 +15,7 @@ public class ClickGui extends GuiScreen {
    private static final int PADDING = 10;
    private static final int TITLE_BAR_HEIGHT = 20;
    private static final int TAB_BAR_HEIGHT = 18;
-   private static final int CONTENT_HEIGHT = 104;
+   private static final int CONTENT_HEIGHT = 152; // two rows of alert cards (72*2 + gap)
    private static final int FLASH_CARD_HEIGHT = 100;
    private static final int NAMETAG_CARD_HEIGHT = 104;
    private static final int TAB_GAP = 24;
@@ -46,6 +46,12 @@ public class ClickGui extends GuiScreen {
          () -> cfg.v.detectLegitScaffold, (v) -> cfg.v.detectLegitScaffold = v, CARD_W, CARD_H));
       this.alertCards.add(new ModuleCard("Killaura", "Silent/snap aim, robotic rotations, eating mid-swing.",
          () -> cfg.v.detectKillaura, (v) -> cfg.v.detectKillaura = v, CARD_W, CARD_H));
+      this.alertCards.add(new ModuleCard("NoSlow", "Sprinting while eating/using an item.",
+         () -> cfg.v.detectNoSlow, (v) -> cfg.v.detectNoSlow = v, CARD_W, CARD_H));
+      this.alertCards.add(new ModuleCard("Speed", "Sustained ground speed past a vanilla sprint.",
+         () -> cfg.v.detectSpeed, (v) -> cfg.v.detectSpeed = v, CARD_W, CARD_H));
+      this.alertCards.add(new ModuleCard("Fly", "Hovering in air with no vertical motion.",
+         () -> cfg.v.detectFly, (v) -> cfg.v.detectFly = v, CARD_W, CARD_H));
 
       this.flashCard = new FlashSettingsCard(CARD_W * 2 + GAP, FLASH_CARD_HEIGHT);
       this.nametagCard = new NametagSettingsCard(CARD_W * 3 + GAP * 2, NAMETAG_CARD_HEIGHT);

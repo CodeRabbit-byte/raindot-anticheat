@@ -57,6 +57,10 @@ Get-File 'https://repo1.maven.org/maven2/net/md-5/SpecialSource/1.11.4/SpecialSo
 # 5) LWJGL (org.lwjgl.input.Keyboard / org.lwjgl.opengl.GL11 at compile time)
 Get-File 'https://libraries.minecraft.net/org/lwjgl/lwjgl/lwjgl/2.9.4-nightly-20150209/lwjgl-2.9.4-nightly-20150209.jar' (Join-Path $libs 'lwjgl-2.9.4.jar')
 
+# 5b) JUnit (single self-contained jar) for test.ps1 — runs the pure-math tests
+#     with no Minecraft on the classpath. Includes its own console launcher.
+Get-File 'https://repo1.maven.org/maven2/org/junit/platform/junit-platform-console-standalone/1.10.2/junit-platform-console-standalone-1.10.2.jar' (Join-Path $libs 'junit-console-standalone.jar')
+
 # 6) Remap vanilla obfuscated -> Searge. The result is what release Forge mods
 #    link against at runtime, so code compiled against it needs no reobf step.
 $srgJar = Join-Path $libs 'minecraft-1.8.9-srg.jar'
